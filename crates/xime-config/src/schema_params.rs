@@ -22,7 +22,7 @@ use std::path::Path;
 
 use crate::rime_deploy::init_rime_deployer;
 use crate::schema_options::{clear_patch_values, write_patch_values};
-use librime::Config;
+use xime_rime::Config;
 
 /// 全局配置在 rime 里的「文件名 stem」。
 pub const GLOBAL_CONFIG_STEM: &str = "default";

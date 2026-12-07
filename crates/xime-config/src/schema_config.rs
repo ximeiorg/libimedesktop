@@ -1,6 +1,6 @@
 use crate::metadata::app_metadata;
 use crate::rime_deploy::init_rime_deployer;
-use librime::levers::CustomSettings;
+use xime_rime::CustomSettings;
 use serde::Deserialize;
 
 pub struct SchemaConfigManager {

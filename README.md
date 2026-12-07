@@ -1,4 +1,4 @@
-# libximecore
+# libimedesktop
 
 曦码（Xime）输入法的跨端核心库（Rust）。librime 引擎接入、配置与部署、剪贴板存储、JS 插件运行时、语音识别、剪贴板同步都由这里提供。
 
@@ -17,7 +17,7 @@ Android 版不依赖本库，仅插件与语音的调用契约与此处保持一
 XimeYi · XimeYao · Linux 桌面组件 · ximed
                       │
 ┌─────────────────────▼─────────────────────┐
-│ libximecore                               │
+│ libimedesktop                               │
 │  librime-sys2 → librime                   │
 │  xime-config   xime-setup-lib             │
 │  xime-plugin   xime-infer   xime-lexicon  │
@@ -49,8 +49,8 @@ XimeYi · XimeYao · Linux 桌面组件 · ximed
 需要 Rust stable、CMake 与 C++ 工具链、git。
 
 ```bash
-git clone --recurse-submodules https://github.com/ximeiorg/libximecore.git
-cd libximecore
+git clone --recurse-submodules https://github.com/ximeiorg/libimedesktop.git
+cd libimedesktop
 cargo build
 ```
 
@@ -73,8 +73,8 @@ cargo build
 
 ```toml
 [dependencies]
-xime-config = { git = "https://github.com/ximeiorg/libximecore.git", package = "xime-config" }
-xime-plugin = { git = "https://github.com/ximeiorg/libximecore.git", package = "xime-plugin" }
+xime-config = { git = "https://github.com/ximeiorg/libimedesktop.git", package = "xime-config" }
+xime-plugin = { git = "https://github.com/ximeiorg/libimedesktop.git", package = "xime-plugin" }
 ```
 
 本地联调在宿主仓的 `.cargo/config.toml` 里用 `[patch]` 指向本地路径，不改 `Cargo.toml`。

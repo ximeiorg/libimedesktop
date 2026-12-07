@@ -98,7 +98,7 @@ feature，**不用改宿主 Cargo.toml**：
 
 ```toml
 [dependencies]
-xime-infer = { path = "../libximecore/crates/xime-infer", default-features = false }
+xime-infer = { path = "../libimedesktop/crates/xime-infer", default-features = false }
 ```
 
 ```bash

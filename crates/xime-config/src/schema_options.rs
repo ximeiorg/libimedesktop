@@ -13,7 +13,7 @@
 //! ```
 //!
 //! 这套合并 librime 在**部署**时已经做完（`AutoPatchConfigPlugin`），产物落在
-//! `<user>/build/`。所以读取走 [`librime::Config::open_schema`] 拿生效视图即可，
+//! `<user>/build/`。所以读取走 [`Config::open_schema`] 拿生效视图即可，
 //! 不需要自己解析 YAML、也不用实现优先级链。
 //!
 //! ## 为什么写要走文本外科
@@ -28,7 +28,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::rime_deploy::{get_data_dirs, init_rime_deployer};
-use librime::Config;
+use xime_rime::Config;
 
 /// 一个方案开关。
 #[derive(Debug, Clone, PartialEq, Eq)]

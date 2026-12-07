@@ -6,7 +6,19 @@ license.workspace = true
 description = "High-level Rime engine wrapper (Windows/XimeYao 用；macOS 的 ximeyi-engine 是平行实现，见 README)"
 repository.workspace = true
 
+[features]
+# 默认后端：crates/librime（C++）。
+default = ["librime"]
+librime = ["dep:librime", "dep:librime-sys2"]
+# 纯 Rust 后端：切换写法
+#   cargo build --no-default-features --features libxime
+libxime = ["dep:libxime_api", "dep:rime_config"]
+
 [dependencies]
-librime = { path = "../librime" }
-librime-sys2 = { path = "../librime-sys2" }
+librime = { path = "../librime", optional = true }
+librime-sys2 = { path = "../librime-sys2", optional = true }
+libxime_api = { path = "../../../libxime/crates/api", package = "api", optional = true }
+# libxime 的 YAML 配置层（与上面同一个仓库），Config / CustomSettings 用。
+rime_config = { path = "../../../libxime/crates/config", package = "config", optional = true }
 tracing.workspace = true
+thiserror.workspace = true

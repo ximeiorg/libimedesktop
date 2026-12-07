@@ -23,7 +23,7 @@ iced = { version = "0.14", default-features = false, features = [
     "x11",
     "wayland",
 ] }
-xime-config = { path = "../xime-config" }
+xime-config = { path = "../xime-config", default-features = false }
 xime-plugin = { path = "../xime-plugin" }
 # 词库导入页要列出支持的格式、按编码体系筛方案。
 xime-lexicon = { path = "../xime-lexicon" }
@@ -74,7 +74,9 @@ arboard.workspace = true
 rfd.workspace = true
 
 [features]
-default = []
+default = ["librime"]
+librime = ["xime-config/librime"]
+libxime = ["xime-config/libxime"]
 smart-suggestion-page = []
 pair-page = ["dep:xime-p2p"]
 clipboard-page = []

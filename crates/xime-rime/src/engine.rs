@@ -1,6 +1,9 @@
-use librime::{
-    create_session, finalize, full_deploy_and_wait, get_api, initialize, is_maintenance_mode,
-    join_maintenance_thread, setup, start_maintenance, DeployResult, Session, Traits,
+use crate::backend::{
+    change_page as backend_change_page, clear_composition as backend_clear_composition,
+    commit_composition as backend_commit_composition, create_session, finalize,
+    full_deploy_and_wait, initialize, is_maintenance_mode, join_maintenance_thread,
+    schema_list as backend_schema_list, select_candidate as backend_select_candidate, set_input,
+    setup, start_maintenance, version as backend_version, DeployResult, Session, Traits,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
@@ -150,28 +153,11 @@ impl RimeEngine {
     }
 
     pub fn commit_composition(&mut self) -> bool {
-        unsafe {
-            let api = get_api();
-            if api.is_null() {
-                return false;
-            }
-            if let Some(commit) = (*api).commit_composition {
-                commit(self.session.session_id()) != 0
-            } else {
-                false
-            }
-        }
+        backend_commit_composition(&self.session)
     }
 
     pub fn clear_composition(&mut self) {
-        unsafe {
-            let api = get_api();
-            if !api.is_null() {
-                if let Some(clear) = (*api).clear_composition {
-                    clear(self.session.session_id());
-                }
-            }
-        }
+        backend_clear_composition(&self.session);
     }
 
     pub fn get_commit(&self) -> Option<String> {
@@ -198,7 +184,7 @@ impl RimeEngine {
     pub fn preedit(&self) -> Option<String> {
         self.session
             .context()
-            .and_then(|ctx| ctx.composition().preedit.map(|s: &str| s.to_string()))
+            .and_then(|ctx| ctx.composition().preedit.clone())
     }
 
     /// 当前页候选（`get_candidates` 的别名）。
@@ -237,7 +223,7 @@ impl RimeEngine {
                 cursor_pos: comp.cursor_pos,
                 sel_start: comp.sel_start,
                 sel_end: comp.sel_end,
-                preedit: comp.preedit.map(|s: &str| s.to_string()),
+                preedit: comp.preedit.clone(),
             }
         })
     }
@@ -251,8 +237,8 @@ impl RimeEngine {
                     .candidates
                     .iter()
                     .map(|c| Candidate {
-                        text: c.text.to_string(),
-                        comment: c.comment.map(|s: &str| s.to_string()),
+                        text: c.text.clone(),
+                        comment: c.comment.clone(),
                     })
                     .collect();
 
@@ -295,52 +281,19 @@ impl RimeEngine {
     }
 
     pub fn select_candidate(&mut self, index: usize) -> bool {
-        unsafe {
-            let api = get_api();
-            if api.is_null() {
-                return false;
-            }
-            if let Some(select) = (*api).select_candidate {
-                select(self.session.session_id(), index) != 0
-            } else if let Some(select_on_page) = (*api).select_candidate_on_current_page {
-                select_on_page(self.session.session_id(), index) != 0
-            } else {
-                false
-            }
-        }
+        backend_select_candidate(&self.session, index)
     }
 
     pub fn change_page(&mut self, backward: bool) -> bool {
-        unsafe {
-            let api = get_api();
-            if api.is_null() {
-                return false;
-            }
-            if let Some(change) = (*api).change_page {
-                change(self.session.session_id(), if backward { 1 } else { 0 }) != 0
-            } else {
-                false
-            }
-        }
+        backend_change_page(&self.session, backward)
     }
 
     pub fn get_input(&self) -> Option<String> {
-        self.session.get_input().map(|s: &str| s.to_string())
+        self.session.get_input()
     }
 
     pub fn set_input(&mut self, input: &str) -> bool {
-        unsafe {
-            let api = get_api();
-            if api.is_null() {
-                return false;
-            }
-            if let Some(set_input) = (*api).set_input {
-                let c_input = std::ffi::CString::new(input).unwrap();
-                set_input(self.session.session_id(), c_input.as_ptr()) != 0
-            } else {
-                false
-            }
-        }
+        set_input(&self.session, input)
     }
 
     pub fn set_option(&mut self, option: &str, value: bool) {
@@ -352,37 +305,7 @@ impl RimeEngine {
     }
 
     pub fn get_schema_list(&self) -> Vec<(String, String)> {
-        unsafe {
-            let api = get_api();
-            if api.is_null() {
-                return Vec::new();
-            }
-
-            let mut list = librime_sys2::RimeSchemaList {
-                size: 0,
-                list: std::ptr::null_mut(),
-            };
-
-            let mut result = Vec::new();
-            if let Some(get_list) = (*api).get_schema_list {
-                if get_list(&mut list) != 0 {
-                    for i in 0..list.size {
-                        let item = list.list.add(i);
-                        let id = std::ffi::CStr::from_ptr((*item).schema_id)
-                            .to_string_lossy()
-                            .to_string();
-                        let name = std::ffi::CStr::from_ptr((*item).name)
-                            .to_string_lossy()
-                            .to_string();
-                        result.push((id, name));
-                    }
-                    if let Some(free) = (*api).free_schema_list {
-                        free(&mut list);
-                    }
-                }
-            }
-            result
-        }
+        backend_schema_list()
     }
 
     /// 方案是否已部署（build/ 里有部署产物）。只存在 `.schema.yaml` 而未部署的
@@ -519,25 +442,7 @@ impl RimeEngine {
     }
 
     pub fn get_version(&self) -> Option<String> {
-        unsafe {
-            let api = get_api();
-            if api.is_null() {
-                return None;
-            }
-            if let Some(get_ver) = (*api).get_version {
-                let ptr = get_ver();
-                if ptr.is_null() {
-                    None
-                } else {
-                    std::ffi::CStr::from_ptr(ptr)
-                        .to_str()
-                        .ok()
-                        .map(|s: &str| s.to_string())
-                }
-            } else {
-                None
-            }
-        }
+        backend_version()
     }
 }
 

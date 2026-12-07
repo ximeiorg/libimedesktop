@@ -1,6 +1,6 @@
 use crate::metadata::app_metadata;
-pub use librime::levers::SchemaInfo;
-use librime::{initialize, setup, Traits};
+pub use xime_rime::SchemaInfo;
+use xime_rime::{Traits, deploy_config_file, initialize, join_maintenance_thread, setup, start_maintenance};
 use std::path::PathBuf;
 use std::sync::{Once, OnceLock};
 
@@ -151,25 +151,11 @@ pub fn init_rime_deployer() -> Result<(), String> {
 pub fn deploy_all() -> Result<(), String> {
     init_rime_deployer()?;
     let config_file = format!("{}.yaml", app_metadata().config_file_base);
-    unsafe {
-        let api = librime::get_api();
-        if api.is_null() {
-            return Err("Rime API 未初始化".to_string());
-        }
-        let started = (*api).start_maintenance.ok_or("start_maintenance 不可用")?(1);
-        if started != 0 {
-            if let Some(join) = (*api).join_maintenance_thread {
-                join();
-            }
-        }
-        // 全量维护后补跑 xime.yaml 配置部署（幂等）。
-        if let Some(deploy_config) = (*api).deploy_config_file {
-            let version_key =
-                std::ffi::CString::new("config_version").map_err(|e| e.to_string())?;
-            let config_c = std::ffi::CString::new(config_file).map_err(|e| e.to_string())?;
-            deploy_config(config_c.as_ptr(), version_key.as_ptr());
-        }
-    }
+    // 全量维护：`start_maintenance(true)` + 等待完成。
+    start_maintenance(true).map_err(|error| error.to_string())?;
+    join_maintenance_thread();
+    // 维护后补跑 xime.yaml 配置部署（幂等）。
+    deploy_config_file(&config_file, "config_version");
     Ok(())
 }
 

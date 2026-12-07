@@ -3,7 +3,7 @@
 同一个文件名、同一套字段命名，两端各自只读自己用得上的部分，其余原样保留（用户改写时不会丢）。
 
 - 移动端：`app/src/main/assets/xime.yaml` → 用户 `rime/xime.custom.yaml`
-- 桌面端：`libximecore/resources/xime.yaml` → 系统级（`/usr/share/xime/xime.yaml`、exe 旁 `data/`）→ 用户 `xime.custom.yaml`
+- 桌面端：`libimedesktop/resources/xime.yaml` → 系统级（`/usr/share/xime/xime.yaml`、exe 旁 `data/`）→ 用户 `xime.custom.yaml`
 
 ## 合并规则
 

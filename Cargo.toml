@@ -34,7 +34,7 @@ default-members = [
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/ximeiorg/libximecore"
+repository = "https://github.com/ximeiorg/libimedesktop"
 
 # 许可说明：本 workspace 全部为 GPL-3.0-or-later。
 # - xime-sync-domain / xime-p2p：已迁到独立仓 libximep2p（GPL-3.0-or-later，git 依赖）
