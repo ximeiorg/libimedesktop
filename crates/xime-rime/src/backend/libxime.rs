@@ -14,6 +14,9 @@ static API: OnceLock<Mutex<XimeApi>> = OnceLock::new();
 /// 用户数据目录（libxime 的 API 不暴露读回接口，这里自己记一份）。
 static USER_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+/// 随包（只读）数据目录：用户目录缺方案时从这里复制。
+static SHARED_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
 fn api() -> MutexGuard<'static, XimeApi> {
     API.get_or_init(|| Mutex::new(XimeApi::new()))
         .lock()
@@ -97,16 +100,55 @@ impl Traits {
 
 /// 记下数据目录（libxime 没有单独的 setup 阶段，这里只为对齐接口）。
 pub fn setup(traits: &mut Traits) {
-    if traits.user_data_dir.is_empty() {
+    if traits.shared_data_dir.is_empty() && traits.user_data_dir.is_empty() {
         return;
     }
-    let dir = std::path::PathBuf::from(&traits.user_data_dir);
-    let _ = USER_DIR.set(dir.clone());
-    api().set_data_dir(dir);
+    if !traits.user_data_dir.is_empty() {
+        let _ = USER_DIR.set(std::path::PathBuf::from(&traits.user_data_dir));
+    }
+    if !traits.shared_data_dir.is_empty() {
+        let _ = SHARED_DIR.set(std::path::PathBuf::from(&traits.shared_data_dir));
+    }
 }
 
 pub fn initialize(traits: &mut Traits) -> Result<()> {
     setup(traits);
+    let dir = USER_DIR.get().ok_or(Error::ApiNotInitialized)?.clone();
+    std::fs::create_dir_all(&dir).map_err(|error| Error::Init(error.to_string()))?;
+
+    // libxime 只在 data_dir 里找 `<id>.schema.yaml`，而 rime 的惯例是「共享目录
+    // 只读 + 用户目录可写」。用户目录还没有方案时，先把随包数据复制进来，
+    // 否则既部署不出码表，也切不了方案（表现就是「打什么都出不来候选」）。
+    if !has_schema(&dir) {
+        if let Some(shared) = SHARED_DIR.get() {
+            if has_schema(shared) {
+                copy_tree(shared, &dir).map_err(|error| Error::Init(error.to_string()))?;
+            }
+        }
+    }
+
+    api().set_data_dir(dir.clone());
+
+    // 部署不能占着按键路径那把锁，也不该卡启动：编码表要几秒，而本函数在
+    // InputMethodKit 主线程上跑。放到后台线程，用独立的 XimeApi 实例部署。
+    // 只认自己的产物标记：目录里的 `.table.bin` 可能是 C++ 引擎编的，
+    // libxime 读不通会现场重编（首个会话要二十多秒）。
+    if !has_own_artifacts(&dir) {
+        std::thread::spawn(move || {
+            let mut deployer = XimeApi::new();
+            deployer.set_data_dir(dir.clone());
+            match deployer.deploy(&dir) {
+                Ok(_) => {
+                    let marker = dir.join(DEPLOY_MARKER);
+                    if let Some(parent) = marker.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&marker, b"libxime\n");
+                }
+                Err(error) => eprintln!("[xime-rime] libxime 后台部署失败：{error}"),
+            }
+        });
+    }
     Ok(())
 }
 
@@ -116,16 +158,51 @@ pub fn is_maintenance_mode() -> bool {
     false
 }
 
-/// 增量部署：把 `*.schema.yaml` 编成码表。
+/// 部署已在 [`initialize`] 里转后台，这里不再阻塞。
 pub fn start_maintenance(_full_check: bool) -> Result<()> {
-    let dir = USER_DIR.get().ok_or(Error::ApiNotInitialized)?.clone();
-    api()
-        .deploy(&dir)
-        .map(|_| ())
-        .map_err(|error| Error::Init(error.to_string()))
+    Ok(())
 }
 
 pub fn join_maintenance_thread() {}
+
+/// 目录里有没有方案文件。
+fn has_schema(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".schema.yaml")
+        })
+    })
+}
+
+/// 是否已经用纯 Rust 引擎部署过。
+fn has_own_artifacts(dir: &std::path::Path) -> bool {
+    dir.join(DEPLOY_MARKER).is_file()
+}
+
+const DEPLOY_MARKER: &str = "build/.libxime-deployed";
+
+/// 复制随包数据：用户定制与既有部署产物不动。
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".custom.yaml") || name_str == "build" || name_str.starts_with('.') {
+            continue;
+        }
+        let src = entry.path();
+        let dest = to.join(&name);
+        if src.is_dir() {
+            std::fs::create_dir_all(&dest)?;
+            copy_tree(&src, &dest)?;
+        } else if src.is_file() {
+            std::fs::copy(&src, &dest)?;
+        }
+    }
+    Ok(())
+}
 
 pub fn full_deploy_and_wait() -> DeployResult {
     match start_maintenance(true) {
@@ -198,10 +275,19 @@ impl Session {
     }
 
     pub fn commit(&self) -> Option<Commit> {
-        api()
-            .committed_text(self.id)
-            .filter(|text| !text.is_empty())
-            .map(|text| Commit { text })
+        // libxime 的 `committed_text` 是常驻字段（读多少次都是同一份），
+        // librime 的 `commit()` 则是「取一次就没了」。用上屏序号比对，
+        // 把语义对齐过来——否则每按一个键都会把上一次上屏再插一遍。
+        let serial = api().commit_serial(self.id)?;
+        if serial <= self.last_commit_serial.get() {
+            return None;
+        }
+        let text = api().committed_text(self.id)?;
+        if text.is_empty() {
+            return None;
+        }
+        self.last_commit_serial.set(serial);
+        Some(Commit { text })
     }
 
     pub fn status(&self) -> Result<Status> {
@@ -248,7 +334,57 @@ pub fn create_session() -> Result<Session> {
     if API.get().is_none() {
         return Err(Error::ApiNotInitialized);
     }
-    Ok(Session::new(api().create_session()))
+    let id = api().create_session();
+    // librime 建会话时会沿用 `default.yaml` 里 `schema_list` 的第一项；libxime
+    // 不会——不显式切一次，会话就没有可用方案，敲什么都只进组合区、没有候选。
+    if let Some(schema) = default_schema_id() {
+        api().switch_schema(id, &schema);
+    }
+    Ok(Session::new(id))
+}
+
+/// 默认方案：`default.custom.yaml` 的 `schema_list` 第一项 → `default.yaml`
+/// 的同名字段 → 目录里第一个 `*.schema.yaml`。
+fn default_schema_id() -> Option<String> {
+    let dir = USER_DIR.get()?;
+    for name in ["default.custom.yaml", "default.yaml"] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let config = rime_config::Config::load_from_file(&path).ok()?;
+        if let Some(list) = config.get_list("patch/schema_list") {
+            if let Some(id) = first_schema_in(list) {
+                return Some(id);
+            }
+        }
+        if let Some(list) = config.get_list("schema_list") {
+            if let Some(id) = first_schema_in(list) {
+                return Some(id);
+            }
+        }
+    }
+    let mut schemas: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_suffix(".schema.yaml")
+                .map(str::to_string)
+        })
+        .collect();
+    schemas.sort();
+    schemas.into_iter().next()
+}
+
+fn first_schema_in(list: &rime_config::ConfigList) -> Option<String> {
+    list.iter().find_map(|item| {
+        item.as_map()
+            .and_then(|map| map.get_value("schema"))
+            .map(|value| value.to_string_value())
+    })
 }
 
 // ---------------------------------------------------------------------------
