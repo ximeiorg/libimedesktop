@@ -17,8 +17,12 @@ libxime = ["dep:libxime_api", "dep:rime_config"]
 [dependencies]
 librime = { path = "../librime", optional = true }
 librime-sys2 = { path = "../librime-sys2", optional = true }
-libxime_api = { path = "../../../libxime/crates/api", package = "api", optional = true }
+# 指向 libxime 独立仓（固定 rev，与 libximep2p 同一策略）。不用 ../libxime
+# 相对路径：git 依赖被 cargo 检出到 ~/.cargo/git/checkouts 后，路径依赖会
+# 落到 checkout 之外，CI / 其它宿主无法解析。本地联调在宿主仓的
+# .cargo/config.toml 里把这两个包 patch 到 ../libxime。
+libxime_api = { git = "https://github.com/ximeiorg/libxime.git", rev = "52357ad92d0dfabaf013c7d10c65c5c5f631545b", package = "api", optional = true }
 # libxime 的 YAML 配置层（与上面同一个仓库），Config / CustomSettings 用。
-rime_config = { path = "../../../libxime/crates/config", package = "config", optional = true }
+rime_config = { git = "https://github.com/ximeiorg/libxime.git", rev = "52357ad92d0dfabaf013c7d10c65c5c5f631545b", package = "config", optional = true }
 tracing.workspace = true
 thiserror.workspace = true

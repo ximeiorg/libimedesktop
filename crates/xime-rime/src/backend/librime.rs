@@ -4,12 +4,12 @@
 //! `&[Candidate]`）统一成 owned 结构，使上层拿到的类型与 `backend::libxime`
 //! 完全一致，`engine.rs` 不需要任何 `#[cfg]`。
 
-pub use librime::{
-    Config, DeployResult, Traits, create_session as raw_create_session, finalize,
-    full_deploy_and_wait, initialize, is_maintenance_mode, join_maintenance_thread, setup,
-    start_maintenance,
-};
 pub use librime::levers::CustomSettings;
+pub use librime::{
+    create_session as raw_create_session, finalize, full_deploy_and_wait, initialize,
+    is_maintenance_mode, join_maintenance_thread, setup, start_maintenance, Config, DeployResult,
+    Traits,
+};
 
 use librime::get_api;
 
@@ -342,6 +342,11 @@ pub fn deploy_config_file(config_file: &str, version_key: &str) -> bool {
         };
         deploy(config.as_ptr(), version.as_ptr()) != 0
     }
+}
+
+/// 用户资料同步（用户词典快照导出 + 合并回 leveldb）。
+pub fn sync_user_data() -> Result<()> {
+    librime::sync_user_data()
 }
 
 /// 列出全部用户词典名。

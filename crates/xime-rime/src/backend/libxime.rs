@@ -98,6 +98,12 @@ impl Traits {
     }
 }
 
+impl Default for Traits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 记下数据目录（libxime 没有单独的 setup 阶段，这里只为对齐接口）。
 pub fn setup(traits: &mut Traits) {
     if traits.shared_data_dir.is_empty() && traits.user_data_dir.is_empty() {
@@ -522,6 +528,22 @@ pub fn deploy_config_file(_config_file: &str, _version_key: &str) -> bool {
     true
 }
 
+/// 用户资料同步：librime 的 `sync_user_data` 会把用户词典写成快照并与
+/// leveldb 合并。libxime 没有同名 API，这里用「导出快照 → 再导入」走一遍同样
+/// 的落盘路径，多端拿到的 `sync/user_dict/*.userdb.txt` 与 C++ 版一致。
+pub fn sync_user_data() -> Result<()> {
+    let dir = USER_DIR.get().ok_or(Error::ApiNotInitialized)?;
+    let sync_dir = dir.join("sync").join("user_dict");
+    std::fs::create_dir_all(&sync_dir).map_err(|error| Error::Init(error.to_string()))?;
+    for name in list_user_dicts() {
+        let snapshot = sync_dir.join(format!("{name}.userdb.txt"));
+        let snapshot = snapshot.to_string_lossy().into_owned();
+        export_user_dict(&name, &snapshot)?;
+        import_user_dict(&name, &snapshot)?;
+    }
+    Ok(())
+}
+
 /// 列出全部用户词典名：扫 `<user_dir>/*.userdb` 与 `*.userdb.txt`。
 pub fn list_user_dicts() -> Vec<String> {
     let Some(dir) = USER_DIR.get() else {
@@ -624,7 +646,8 @@ impl Config {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.get_list_size("schema") == 0 && self.inner.get_string("schema/schema_id").is_none()
+        self.inner.get_list_size("schema") == 0
+            && self.inner.get_string("schema/schema_id").is_none()
     }
 
     pub fn get_string(&self, key: &str) -> Option<String> {
@@ -679,8 +702,10 @@ impl CustomSettings {
     }
 
     pub fn get_string(&self, key: &str) -> Option<String> {
-        self.get(key)
-            .and_then(|item| item.as_value().map(rime_config::ConfigValue::to_string_value))
+        self.get(key).and_then(|item| {
+            item.as_value()
+                .map(rime_config::ConfigValue::to_string_value)
+        })
     }
 
     pub fn get_int(&self, key: &str) -> Option<i32> {

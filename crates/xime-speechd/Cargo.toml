@@ -11,7 +11,12 @@ name = "xime-speechd"
 path = "src/main.rs"
 
 [features]
-default = []
+# 引擎后端二选一，与宿主保持一致。speechd 本身不用 rime，但 xime-config
+# 依赖 xime-rime，默认 feature 会把 C++ librime 链进来；libxime 包要彻底
+# 不依赖 librime，就必须显式切过来。
+default = ["librime"]
+librime = ["xime-config/librime"]
+libxime = ["xime-config/libxime"]
 metal = ["xime-speech-service/metal"]
 cuda = ["xime-speech-service/cuda"]
 accelerate = ["xime-speech-service/accelerate"]
@@ -20,7 +25,7 @@ accelerate = ["xime-speech-service/accelerate"]
 xime-speech-service = { path = "../xime-speech-service" }
 # 读 `speech.toml` 的总开关：关掉语音后进程要自己退出，不能把 1–2 GB 的
 # 模型内存一直占着（宿主也不一定还活着来发 Shutdown）。
-xime-config = { path = "../xime-config" }
+xime-config = { path = "../xime-config", default-features = false }
 serde_json.workspace = true
 
 [dev-dependencies]
