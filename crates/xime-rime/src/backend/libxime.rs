@@ -141,20 +141,26 @@ pub fn initialize(traits: &mut Traits) -> Result<()> {
     // libxime 读不通会现场重编（首个会话要二十多秒）。
     if !has_own_artifacts(&dir) {
         std::thread::spawn(move || {
-            let mut deployer = XimeApi::new();
-            deployer.set_data_dir(dir.clone());
-            match deployer.deploy(&dir) {
-                Ok(_) => {
-                    let marker = dir.join(DEPLOY_MARKER);
-                    if let Some(parent) = marker.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&marker, b"libxime\n");
-                }
-                Err(error) => eprintln!("[xime-rime] libxime 后台部署失败：{error}"),
+            if let Err(error) = deploy_now(&dir) {
+                eprintln!("[xime-rime] libxime 后台部署失败：{error}");
             }
         });
     }
+    Ok(())
+}
+
+/// 同步部署一次并写产物标记（`full_check` 维护 / 手工重新部署用）。
+fn deploy_now(dir: &std::path::Path) -> Result<()> {
+    let mut deployer = XimeApi::new();
+    deployer.set_data_dir(dir.to_path_buf());
+    deployer
+        .deploy(dir)
+        .map_err(|error| Error::Init(error.to_string()))?;
+    let marker = dir.join(DEPLOY_MARKER);
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&marker, b"libxime\n");
     Ok(())
 }
 
@@ -164,9 +170,14 @@ pub fn is_maintenance_mode() -> bool {
     false
 }
 
-/// 部署已在 [`initialize`] 里转后台，这里不再阻塞。
-pub fn start_maintenance(_full_check: bool) -> Result<()> {
-    Ok(())
+/// `full_check = true` 时同步部署（`RimeEngine::deploy` / `redeploy` 依赖
+/// 它拿到真实结果）；否则交给 [`initialize`] 的后台线程，不阻塞调用方。
+pub fn start_maintenance(full_check: bool) -> Result<()> {
+    if !full_check {
+        return Ok(());
+    }
+    let dir = USER_DIR.get().ok_or(Error::ApiNotInitialized)?.clone();
+    deploy_now(&dir)
 }
 
 pub fn join_maintenance_thread() {}
