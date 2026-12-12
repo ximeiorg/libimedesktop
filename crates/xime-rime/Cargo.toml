@@ -26,3 +26,11 @@ libxime_api = { git = "https://github.com/ximeiorg/libxime.git", rev = "52357ad9
 rime_config = { git = "https://github.com/ximeiorg/libxime.git", rev = "52357ad92d0dfabaf013c7d10c65c5c5f631545b", package = "config", optional = true }
 tracing.workspace = true
 thiserror.workspace = true
+
+# `src/key.rs` 在 `#[cfg(target_os = "windows")]` 下用 `GetAsyncKeyState` /
+# `GetKeyState` 读修饰键状态。这段代码只在 Windows 生效，而本仓日常在 macOS 上
+# 构建（`xime-rime` 也不在 `default-members` 里），所以漏了依赖一直没被发现——
+# Windows 侧 `cargo build -p xime-rime` 会直接报 `E0433 cannot find module or crate
+# 'windows'`。feature 集合与 `crates/librime` 的同一段代码保持一致。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_UI_Input_KeyboardAndMouse"] }
