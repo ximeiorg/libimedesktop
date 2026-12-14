@@ -70,12 +70,12 @@ zstd = "0.14.5"
 
 aes-gcm = "0.11.1"
 base64 = "0.23.1"
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 config = "0.15.27"
 sha2 = "0.11.3"
 subtle = "2"
 http = "1.6.0"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 rfd = "0.18.0"
 hmac = "0.13"
