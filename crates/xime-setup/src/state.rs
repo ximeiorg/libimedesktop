@@ -1,7 +1,7 @@
 use crate::theme::{SystemTheme, ThemeColors};
 use serde::Deserialize;
 use sha2::Digest;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -19,7 +19,14 @@ use xime_config::{
     SchemaParamsPatch, XimeConfig,
 };
 
-static MARKET_TASK_RESULT: OnceLock<Mutex<Option<MarketTaskResult>>> = OnceLock::new();
+/// 方案市场后台任务的完成通知队列。
+///
+/// 下载和安装/卸载是两条独立的流水线：下载只写 `market/` 缓存，安装写 rime 目录。
+/// 以前两类任务共用一个 `Option` 结果槽，任一方写入后 `poll_market_task` 会把
+/// `downloading` 和 `installing` 一起清掉，所以只能让下载独占整个市场模块——一个
+/// 卡住的下载就会让所有「安装」按钮变成点不动的灰按钮。改成队列后各任务的完成
+/// 通知都能保留，回收时也只需清理该任务自己的忙标记。
+static MARKET_TASK_RESULTS: OnceLock<Mutex<VecDeque<MarketTaskResult>>> = OnceLock::new();
 static MARKET_YAML_RESULT: OnceLock<Mutex<Option<Result<String, String>>>> = OnceLock::new();
 static DEPLOY_RESULT: OnceLock<Mutex<Option<Result<String, String>>>> = OnceLock::new();
 static MODEL_TASK_RESULT: OnceLock<Mutex<Option<ModelTaskResult>>> = OnceLock::new();
@@ -78,8 +85,15 @@ fn schema_snapshot() -> &'static Mutex<Option<SchemaSnapshot>> {
     SCHEMA_SNAPSHOT.get_or_init(|| Mutex::new(None))
 }
 
-fn market_task_result() -> &'static Mutex<Option<MarketTaskResult>> {
-    MARKET_TASK_RESULT.get_or_init(|| Mutex::new(None))
+fn market_task_results() -> &'static Mutex<VecDeque<MarketTaskResult>> {
+    MARKET_TASK_RESULTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn push_market_task_result(result: MarketTaskResult) {
+    match market_task_results().lock() {
+        Ok(mut queue) => queue.push_back(result),
+        Err(poisoned) => poisoned.into_inner().push_back(result),
+    }
 }
 
 fn market_yaml_result() -> &'static Mutex<Option<Result<String, String>>> {
@@ -88,6 +102,95 @@ fn market_yaml_result() -> &'static Mutex<Option<Result<String, String>>> {
 
 fn deploy_result() -> &'static Mutex<Option<Result<String, String>>> {
     DEPLOY_RESULT.get_or_init(|| Mutex::new(None))
+}
+
+/// 后台切换方案的合并状态。
+///
+/// 设置页以前在 UI 线程同步等 `SelectSchema` 的 IPC 回包；libxime 加载大方案
+/// （如万象）要重建引擎数秒，这期间整个设置窗口都点不动。现在只把最新目标
+/// 交给后台 worker：连续点击同一/不同方案会覆盖 pending，不排队做无用重载。
+#[derive(Default)]
+struct SchemaSwitchState {
+    generation: u64,
+    pending: Option<(String, String)>,
+    running: bool,
+    result: Option<(u64, Result<String, String>)>,
+}
+
+static SCHEMA_SWITCH_STATE: OnceLock<Mutex<SchemaSwitchState>> = OnceLock::new();
+
+fn schema_switch_state() -> &'static Mutex<SchemaSwitchState> {
+    SCHEMA_SWITCH_STATE.get_or_init(|| Mutex::new(SchemaSwitchState::default()))
+}
+
+/// 把方案切换交给后台 worker；返回是否已排入（当前实现总会接收最新请求）。
+fn start_schema_switch(schema_id: &str, schema_name: &str) -> bool {
+    let mut state = match schema_switch_state().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    state.generation = state.generation.wrapping_add(1);
+    state.pending = Some((schema_id.to_string(), schema_name.to_string()));
+    state.result = None;
+    if state.running {
+        return true;
+    }
+    state.running = true;
+    drop(state);
+
+    std::thread::spawn(|| loop {
+        let next = {
+            let mut state = match schema_switch_state().lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match state.pending.take() {
+                Some(target) => Some((state.generation, target)),
+                None => {
+                    state.running = false;
+                    None
+                }
+            }
+        };
+        let Some((generation, (schema_id, schema_name))) = next else {
+            break;
+        };
+
+        // server 正在重载/切换上一个方案时会短暂 try_lock 失败；这是后台线程，
+        // 可以每 200ms 重试，不能像同步路径那样一次失败就回「切换失败」。
+        let mut switched = false;
+        for attempt in 0..100 {
+            if notify_select_schema(&schema_id) {
+                switched = true;
+                break;
+            }
+            if attempt < 99 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+
+        let mut state = match schema_switch_state().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.pending.is_some() {
+            // 用户在切换期间又点了别的方案：旧结果已过时，直接处理最新目标。
+            continue;
+        }
+        state.running = false;
+        state.result = Some((
+            generation,
+            if switched {
+                Ok(format!("已切换到「{schema_name}」"))
+            } else {
+                Err(format!(
+                    "切换到「{schema_name}」超时：引擎可能仍在加载，请稍后重试"
+                ))
+            },
+        ));
+        break;
+    });
+    true
 }
 
 fn schema_options_result(
@@ -149,6 +252,8 @@ impl MarketNotice {
 
 pub enum MarketTaskResult {
     DownloadDone(String),
+    /// 下载失败。与 `Error` 分开：失败只能清 `downloading`，不能误清正在进行的安装。
+    DownloadFailed(MarketNotice),
     /// 安装完成（已安装包列表按注册表重建，无需回传 id）+ 统一文案。
     InstallDone(MarketNotice),
     /// 卸载完成（同上）。
@@ -166,7 +271,12 @@ pub enum MarketTaskResult {
 /// 正常流程由后台线程写入，这里只是把同一条通道暴露出来，避免验证脚本
 /// 为了测「页面文案与通知同源」而复制一份业务逻辑。
 pub fn set_market_task_result(result: MarketTaskResult) {
-    *market_task_result().lock().unwrap() = Some(result);
+    let mut queue = match market_task_results().lock() {
+        Ok(queue) => queue,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    queue.clear();
+    queue.push_back(result);
 }
 
 enum ModelTaskResult {
@@ -1579,9 +1689,16 @@ impl SettingsState {
         manager.set_schema_list(&refs)?;
         manager.save()?;
 
-        // 2) 已部署 → 直接切（毫秒级）。
-        if notify_select_schema(&selected_id) {
-            return Ok(format!("已切换到「{}」", selected_name));
+        // 2) 已部署 → 后台切。libxime 首次加载万象等大方案要数秒，绝不能
+        //    在 UI 线程同步等 IPC；否则设置窗口整个冻结，连状态轮询都停。
+        let deployed = self
+            .input_schema
+            .deployed_schema_ids
+            .iter()
+            .any(|id| id == &selected_id);
+        if deployed {
+            start_schema_switch(&selected_id, &selected_name);
+            return Ok(format!("正在切换到「{}」…", selected_name));
         }
 
         // 3) 未部署 → 后台部署 + 让宿主重建会话 + 补选中，结果由 poll_deploy 提示。
@@ -1727,6 +1844,39 @@ impl SettingsState {
             // 修饰键写的是全局配置，部署后同样要重读（校验是否真的落盘）。
             self.hotkeys.loaded = false;
             self.modifiers_ensure();
+        }
+    }
+
+    /// BackgroundPoll：回收后台方案切换结果并提示；过时目标的结果直接丢弃。
+    fn poll_schema_switch(&mut self) {
+        let latest = match schema_switch_state().lock() {
+            Ok(mut state) => {
+                let generation = state.generation;
+                state
+                    .result
+                    .take()
+                    .filter(|(result_generation, _)| *result_generation == generation)
+                    .map(|(_, result)| result)
+            }
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                let generation = state.generation;
+                state
+                    .result
+                    .take()
+                    .filter(|(result_generation, _)| *result_generation == generation)
+                    .map(|(_, result)| result)
+            }
+        };
+        if let Some(result) = latest {
+            match result {
+                Ok(message) => {
+                    // 引擎已切到目标方案：当前「选项」页可能仍缓存旧方案的开关。
+                    self.invalidate_schema_options();
+                    self.show_message(message);
+                }
+                Err(message) => self.show_message(message),
+            }
         }
     }
 
@@ -2214,65 +2364,82 @@ impl SettingsState {
 
     /// 轮询方案市场后台任务结果。返回是否有变化。
     pub fn poll_market_task(&mut self) -> bool {
-        let result = market_task_result().lock().unwrap().take();
-        let Some(result) = result else {
-            return false;
-        };
-        match result {
-            MarketTaskResult::DownloadDone(_id) => {
-                // 重新扫描而不是直接塞 id：老版本的缓存目录名与索引 id 不一致，
-                // 直接塞会让商店页显示一个不存在的包名。
-                self.market_schema.downloaded_ids = self.get_cached_schema_ids();
+        let mut changed = false;
+        loop {
+            let result = match market_task_results().lock() {
+                Ok(mut queue) => queue.pop_front(),
+                Err(poisoned) => poisoned.into_inner().pop_front(),
+            };
+            let Some(result) = result else {
+                break;
+            };
+            changed = true;
+            // 每类任务只清自己的忙标记：下载结果不能把正在进行的安装清掉，
+            // 安装结果也不能让卡住的下载看起来已经结束。
+            let mut reload_schemas = false;
+            let mut notice: Option<MarketNotice> = None;
+            match result {
+                MarketTaskResult::DownloadDone(_id) => {
+                    self.market_schema.finish_download_task();
+                    // 重新扫描而不是直接塞 id：老版本的缓存目录名与索引 id 不一致，
+                    // 直接塞会让商店页显示一个不存在的包名。
+                    self.market_schema.downloaded_ids = self.get_cached_schema_ids();
+                }
+                MarketTaskResult::DownloadFailed(failure) => {
+                    self.market_schema.finish_download_task();
+                    notice = Some(failure);
+                }
+                MarketTaskResult::InstallDone(done) => {
+                    self.market_schema.finish_install_task();
+                    // 已安装包列表按注册表重建（安装/卸载后的归属即事实源），
+                    // 已安装方案列表立即刷新（此前只在启动时加载一次，装完不变）。
+                    self.market_schema.installed_ids = self.get_installed_package_ids();
+                    reload_schemas = true;
+                    notice = Some(done);
+                }
+                MarketTaskResult::UninstallDone(done) => {
+                    self.market_schema.finish_install_task();
+                    self.market_schema.installed_ids = self.get_installed_package_ids();
+                    reload_schemas = true;
+                    notice = Some(done);
+                }
+                MarketTaskResult::DeleteDone(id) => {
+                    // 删除的可能是历史目录名，与列表里的索引 id 写法不同，按归一化 id 比较。
+                    self.market_schema.downloaded_ids.retain(|i| !same_package_id(i, &id));
+                }
+                MarketTaskResult::BuiltinRestored(_n, done) => {
+                    self.market_schema.finish_install_task();
+                    self.market_schema.installed_ids = self.get_installed_package_ids();
+                    reload_schemas = true;
+                    notice = Some(done);
+                }
+                MarketTaskResult::BuiltinCleaned(_n, done) => {
+                    self.market_schema.finish_install_task();
+                    self.market_schema.installed_ids = self.get_installed_package_ids();
+                    reload_schemas = true;
+                    notice = Some(done);
+                }
+                MarketTaskResult::Error(failure) => {
+                    self.market_schema.finish_install_task();
+                    // 失败也要重扫：安装/卸载是写盘中途失败的（文件已拷进去、
+                    // 注册表已登记，部署那一步才报错），页面不重扫就永远停在这一刻
+                    // 之前的列表上——用户只看到一句「导入失败」，完全不知道目录里
+                    // 已经多了什么、下一步该清理哪个包。
+                    reload_schemas = true;
+                    notice = Some(failure);
+                }
             }
-            MarketTaskResult::InstallDone(notice) => {
-                // 已安装包列表按注册表重建（安装/卸载后的归属即事实源），
-                // 已安装方案列表立即刷新（此前只在启动时加载一次，装完不变）。
-                self.market_schema.installed_ids = self.get_installed_package_ids();
+            if reload_schemas {
                 start_schema_reload_async();
+            }
+            if let Some(notice) = notice {
                 // 页面提示与系统通知用同一份文案，成功结果不再只出现在 toast 里。
                 notify_deploy_toast(notice.title, &notice.body);
                 self.market_schema.install_message = Some(notice.body);
                 self.market_schema.install_message_since = Some(std::time::Instant::now());
             }
-            MarketTaskResult::UninstallDone(notice) => {
-                self.market_schema.installed_ids = self.get_installed_package_ids();
-                start_schema_reload_async();
-                notify_deploy_toast(notice.title, &notice.body);
-                self.market_schema.install_message = Some(notice.body);
-                self.market_schema.install_message_since = Some(std::time::Instant::now());
-            }
-            MarketTaskResult::DeleteDone(id) => {
-                // 删除的可能是历史目录名，与列表里的索引 id 写法不同，按归一化 id 比较。
-                self.market_schema.downloaded_ids.retain(|i| !same_package_id(i, &id));
-            }
-            MarketTaskResult::BuiltinRestored(_n, notice) => {
-                self.market_schema.installed_ids = self.get_installed_package_ids();
-                start_schema_reload_async();
-                notify_deploy_toast(notice.title, &notice.body);
-                self.market_schema.install_message = Some(notice.body);
-                self.market_schema.install_message_since = Some(std::time::Instant::now());
-            }
-            MarketTaskResult::BuiltinCleaned(_n, notice) => {
-                self.market_schema.installed_ids = self.get_installed_package_ids();
-                start_schema_reload_async();
-                notify_deploy_toast(notice.title, &notice.body);
-                self.market_schema.install_message = Some(notice.body);
-                self.market_schema.install_message_since = Some(std::time::Instant::now());
-            }
-            MarketTaskResult::Error(notice) => {
-                // 失败也要重扫：安装/卸载是写盘中途失败的（文件已拷进去、
-                // 注册表已登记，部署那一步才报错），页面不重扫就永远停在这一刻
-                // 之前的列表上——用户只看到一句「导入失败」，完全不知道目录里
-                // 已经多了什么、下一步该清理哪个包。
-                start_schema_reload_async();
-                notify_deploy_toast(notice.title, &notice.body);
-                self.market_schema.install_message = Some(notice.body);
-                self.market_schema.install_message_since = Some(std::time::Instant::now());
-            }
         }
-        self.market_schema.downloading = None;
-        self.market_schema.installing = None;
-        true
+        changed
     }
 
     /// 轮询扩展商店下载进度（方案 / 模型通用）。返回是否有变化。
@@ -2366,6 +2533,7 @@ impl SettingsState {
     /// 统一回收后台任务结果（由轮询订阅调用）。
     pub fn poll_background(&mut self) {
         self.poll_deploy();
+        self.poll_schema_switch();
         self.poll_schema_options();
         self.poll_modifiers();
         self.poll_market_yaml();
@@ -2830,14 +2998,15 @@ impl SettingsState {
             let result = do_download(&schema);
             let task = match result {
                 Ok(()) => MarketTaskResult::DownloadDone(schema.id.clone()),
-                Err(e) => MarketTaskResult::Error(MarketNotice::failure(
+                // 下载失败走独立变体：它只清 `downloading`，不会清掉进行中的安装。
+                Err(e) => MarketTaskResult::DownloadFailed(MarketNotice::failure(
                     "方案下载失败",
                     &format!("方案「{}」下载", schema.name),
                     &e.to_string(),
                     "请检查网络后重新下载；若反复失败，可在「输入方案」页确认磁盘空间",
                 )),
             };
-            *market_task_result().lock().unwrap() = Some(task);
+            push_market_task_result(task);
         });
     }
 
@@ -2847,7 +3016,23 @@ impl SettingsState {
     /// （含内置方案包）时**不能直接装**，先弹确认「需要先卸载冲突方案包」——
     /// 这就是方案隔离：一次只存在一个方案包，第三方方案不会与内置方案混装。
     pub fn install_market_schema(&mut self, schema_id: &str) {
-        if self.market_schema.installing.is_some() || self.market_schema.downloading.is_some() {
+        // 只有安装/卸载之间互斥；商店下载只写 market 缓存，不占 rime 目录，
+        // 不能因为另一个包的下载卡住就把已下载/已导入包的「安装」一起锁死。
+        if self.market_schema.installing.is_some() {
+            self.market_schema.install_message =
+                Some("另一个方案包正在安装或卸载，请等它完成后再试".to_string());
+            self.market_schema.install_message_since = Some(std::time::Instant::now());
+            return;
+        }
+        if self
+            .market_schema
+            .downloading
+            .as_deref()
+            .is_some_and(|id| same_package_id(id, schema_id))
+        {
+            self.market_schema.install_message =
+                Some(format!("方案「{}」仍在下载中，请等下载完成后再安装", schema_id));
+            self.market_schema.install_message_since = Some(std::time::Instant::now());
             return;
         }
 
@@ -2870,7 +3055,7 @@ impl SettingsState {
         let Some(conflict) = self.market_schema.conflict_install.take() else {
             return;
         };
-        if self.market_schema.installing.is_some() || self.market_schema.downloading.is_some() {
+        if self.market_schema.installing.is_some() {
             return;
         }
 
@@ -2912,7 +3097,7 @@ impl SettingsState {
                         ))
                     }
                 };
-                *market_task_result().lock().unwrap() = Some(task);
+                push_market_task_result(task);
                 return;
             }
             let result = (|| -> anyhow::Result<()> {
@@ -2940,7 +3125,7 @@ impl SettingsState {
                     ))
                 }
             };
-            *market_task_result().lock().unwrap() = Some(task);
+            push_market_task_result(task);
         });
     }
 
@@ -2953,7 +3138,7 @@ impl SettingsState {
     /// 方案来源互斥：若 rime 目录里还有第三方方案包，先确认卸载它们再还原，
     /// 不允许还原成「内置 + 第三方」混装状态。
     pub fn restore_builtin_schema(&mut self) {
-        if self.market_schema.installing.is_some() || self.market_schema.downloading.is_some() {
+        if self.market_schema.installing.is_some() {
             return;
         }
         match schema_restore_conflict() {
@@ -2975,7 +3160,7 @@ impl SettingsState {
     /// 清理内置方案包：删 builtin 文件、写「已清理」标记（server 重启不再注入
     /// seed），并把启用列表里的内置方案 id 去掉。要求至少还有一个非内置方案可用。
     pub fn clean_builtin_schema(&mut self) {
-        if self.market_schema.installing.is_some() || self.market_schema.downloading.is_some() {
+        if self.market_schema.installing.is_some() {
             return;
         }
         self.market_schema.installing = Some(BUILTIN_PACKAGE_ID.to_string());
@@ -3056,7 +3241,7 @@ impl SettingsState {
                     ))
                 }
             };
-            *market_task_result().lock().unwrap() = Some(task);
+            push_market_task_result(task);
         });
     }
 
@@ -3099,7 +3284,7 @@ impl SettingsState {
                     ))
                 }
             };
-            *market_task_result().lock().unwrap() = Some(task);
+            push_market_task_result(task);
         });
     }
 
@@ -3128,7 +3313,7 @@ impl SettingsState {
                     ))
                 }
             };
-            *market_task_result().lock().unwrap() = Some(task);
+            push_market_task_result(task);
         });
     }
 
@@ -3282,12 +3467,15 @@ impl SettingsState {
             let pkg_dir = package_cache_dir(&sid);
             let _ = std::fs::remove_dir_all(&pkg_dir);
             let task = MarketTaskResult::DeleteDone(sid);
-            *market_task_result().lock().unwrap() = Some(task);
+            push_market_task_result(task);
         });
     }
 
     pub fn uninstall_market_schema(&mut self, schema_id: &str) {
-        if self.market_schema.installing.is_some() || self.market_schema.downloading.is_some() {
+        if self.market_schema.installing.is_some() {
+            self.market_schema.install_message =
+                Some("另一个方案包正在安装或卸载，请等它完成后再试".to_string());
+            self.market_schema.install_message_since = Some(std::time::Instant::now());
             return;
         }
 
@@ -3314,7 +3502,7 @@ impl SettingsState {
                     ))
                 }
             };
-            *market_task_result().lock().unwrap() = Some(task);
+            push_market_task_result(task);
         });
     }
 
@@ -8017,6 +8205,25 @@ pub struct MarketSchemaState {
 }
 
 impl MarketSchemaState {
+    /// 输入方案页的安装/卸载/恢复操作是否因「另一个安装类任务在跑」而禁用。
+    ///
+    /// 只看 `installing`：商店下载（`downloading`）只写 `market/` 缓存，不占
+    /// rime 目录。把下载也算进来，一个卡住的下载会让所有安装按钮都变灰。
+    pub fn install_busy(&self) -> bool {
+        self.installing.is_some()
+    }
+
+    /// 一个商店下载任务结束（成功或失败）：只释放下载自己的忙标记。
+    fn finish_download_task(&mut self) {
+        self.downloading = None;
+        self.download_progress = None;
+    }
+
+    /// 一个安装类任务结束（安装/卸载/还原/清理，成功或失败）：只释放安装标记。
+    fn finish_install_task(&mut self) {
+        self.installing = None;
+    }
+
     /// 当前平台可见的条目数（页脚「共 N 个」要和列表一致）。
     pub fn available_count(&self) -> usize {
         self.schemas
@@ -9197,6 +9404,53 @@ fn extract_tar_gz(archive_path: &std::path::Path, dest: &std::path::Path) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：商店里一个卡住的下载（`downloading` 有值）不能让方案包页的
+    /// 「安装」变成灰按钮——用户实测导入本地包后点「安装」毫无反应。
+    #[test]
+    fn stalled_download_does_not_disable_install_actions() {
+        let mut market = MarketSchemaState {
+            downloading: Some("rime-wanxiang".to_string()),
+            download_progress: Some(0.0),
+            ..MarketSchemaState::default()
+        };
+        assert!(
+            !market.install_busy(),
+            "下载只占 market 缓存，不应禁用输入方案页的安装/卸载/恢复"
+        );
+        market.installing = Some("Rime Wanxiang Base".to_string());
+        assert!(market.install_busy(), "安装类操作之间仍须互斥");
+    }
+
+    /// 下载与安装各自收尾：谁先结束都只能清掉自己的忙标记，不能把另一条
+    /// 仍在进行的任务误判为空闲（否则会重复启动安装/下载，结果通知也会串）。
+    #[test]
+    fn download_and_install_finish_independently() {
+        let mut market = MarketSchemaState {
+            downloading: Some("rime-wanxiang".to_string()),
+            download_progress: Some(0.4),
+            installing: Some("Rime Wanxiang Base".to_string()),
+            ..MarketSchemaState::default()
+        };
+
+        market.finish_download_task();
+        assert_eq!(market.downloading, None);
+        assert_eq!(market.download_progress, None);
+        assert_eq!(
+            market.installing.as_deref(),
+            Some("Rime Wanxiang Base"),
+            "下载结束不能把进行中的安装清成空闲"
+        );
+
+        market.downloading = Some("rime-wanxiang".to_string());
+        market.finish_install_task();
+        assert_eq!(market.installing, None);
+        assert_eq!(
+            market.downloading.as_deref(),
+            Some("rime-wanxiang"),
+            "安装结束不能把仍在进行的下载清成空闲"
+        );
+    }
 
     /// 「选项」tab 的草稿逻辑：不落库也要能算清「改没改」。
     #[test]

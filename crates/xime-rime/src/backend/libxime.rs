@@ -312,7 +312,9 @@ impl Session {
         let is_composing = api().input(self.id).is_some_and(|input| !input.is_empty());
         Ok(Status {
             is_composing,
-            is_ascii_mode: false,
+            // 必须读引擎的真实选项：以前写死 false，导致 `ToggleAsciiMode`
+            // 每次都算出 new_mode=true，一旦切到英文就再也切不回中文。
+            is_ascii_mode: api().get_option("ascii_mode"),
             schema_id,
             schema_name: String::new(),
         })

@@ -322,6 +322,13 @@ impl RimeEngine {
         if !self.schema_deployed(schema_id) {
             return false;
         }
+        // 已经激活的方案再点一次是 no-op：libxime 的 switch_schema 会重建整套
+        // 引擎（万象这类大方案要重新加载大量词典，耗时数秒并长期占住 server
+        // 的引擎锁）。设置页重复点击同一行不应再次触发整轮重载。
+        if self.get_current_schema().as_deref() == Some(schema_id) {
+            self.selected_schema = Some(schema_id.to_string());
+            return true;
+        }
         if self.session.select_schema(schema_id).is_ok() {
             self.selected_schema = Some(schema_id.to_string());
             true

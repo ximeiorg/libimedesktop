@@ -16,8 +16,9 @@ pub fn view<'a>(settings: &'a SettingsState, colors: &'a ThemeColors) -> Element
     let installed_ids = settings.market_schema.installed_ids.clone();
     // 进行中的方案包操作（安装/卸载/还原）：哪个包在忙 + 是否有任务在跑。
     let busy_id = settings.market_schema.installing.as_deref();
-    let any_busy =
-        settings.market_schema.installing.is_some() || settings.market_schema.downloading.is_some();
+    // 方案包页的操作只和安装/卸载互斥。商店正在下载（即使下载卡住）只影响
+    // 下载本身，不能把这里的「安装 / 卸载 / 恢复默认」全变成点不动的灰按钮。
+    let any_busy = settings.market_schema.install_busy();
 
     let header = row![
         text("输入方案")
@@ -322,8 +323,8 @@ fn installed_tab<'a>(settings: &'a SettingsState, colors: &'a ThemeColors) -> El
     let deployed = settings.input_schema.deployed_schema_ids.clone();
     let selected = settings.input_schema.selected_schema;
     let busy_id = settings.market_schema.installing.as_deref();
-    let any_busy =
-        settings.market_schema.installing.is_some() || settings.market_schema.downloading.is_some();
+    // 同上：下载不占 rime 目录，不参与本页的安装互斥。
+    let any_busy = settings.market_schema.install_busy();
 
     if schemas.is_empty() {
         let card_colors = colors;
