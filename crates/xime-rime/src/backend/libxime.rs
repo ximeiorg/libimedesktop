@@ -194,12 +194,118 @@ fn has_schema(dir: &std::path::Path) -> bool {
     })
 }
 
-/// 是否已经用纯 Rust 引擎部署过。
+/// 是否已经用当前版本的纯 Rust 引擎部署过。
+///
+/// 除了「部署过」标记，还要看两件事：
+/// 1. 编译产物格式版本：引擎升级改了编译逻辑后，旧的 `*.table.bin` 必须重编，
+///    否则候选排序会和参考实现对不上；
+/// 2. 源数据是否比部署标记更新：随包词典/方案升级（宿主 `ensure_bundled_rime_data`
+///    把内容变过的文件复制进用户目录）或用户改了配置后，旧产物同样必须重编，
+///    否则候选词还是旧词库（表现为「升级了 rime-wubi 但词库没变」）。
 fn has_own_artifacts(dir: &std::path::Path) -> bool {
-    dir.join(DEPLOY_MARKER).is_file()
+    let marker = dir.join(DEPLOY_MARKER);
+    if !marker.is_file() || !libxime_api::compile_format_matches(dir) {
+        return false;
+    }
+    let Ok(marker_mtime) = marker.metadata().and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    !has_newer_source(dir, marker_mtime)
+}
+
+/// 数据目录里是否存在比部署标记更新的 yaml 源文件。
+///
+/// 只看编译要用到的 `*.yaml` / `*.yml`，并跳过 `build/`（编译产物）、
+/// `*.userdb/`（运行期高频变动）和隐藏文件。
+fn has_newer_source(dir: &std::path::Path, marker_mtime: std::time::SystemTime) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "build" || name.ends_with(".userdb") {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => {
+                if has_newer_source(&path, marker_mtime) {
+                    return true;
+                }
+            }
+            Ok(file_type) if file_type.is_file() => {
+                if !(name.ends_with(".yaml") || name.ends_with(".yml")) {
+                    continue;
+                }
+                if let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) {
+                    if modified > marker_mtime {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 const DEPLOY_MARKER: &str = "build/.libxime-deployed";
+
+#[cfg(test)]
+mod deploy_state_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("xime-rime-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_mtime(path: &std::path::Path, time: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    #[test]
+    fn newer_source_forces_redeploy() {
+        let dir = unique_dir("deploy-state");
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(
+            dir.join("build").join(libxime_api::COMPILE_FORMAT_FILE),
+            format!("{}\n", libxime_api::COMPILE_FORMAT),
+        )
+        .unwrap();
+        let marker = dir.join(DEPLOY_MARKER);
+        std::fs::write(&marker, b"libxime\n").unwrap();
+
+        assert!(has_own_artifacts(&dir), "刚部署完应视为最新");
+
+        // 随包词典升级后文件比部署标记新 → 必须重新部署
+        let dict = dir.join("wubi86.dict.yaml");
+        std::fs::write(&dict, "---\nname: wubi86\n...\n").unwrap();
+        let now = SystemTime::now();
+        set_mtime(&marker, now);
+        set_mtime(&dict, now + Duration::from_secs(5));
+        assert!(!has_own_artifacts(&dir), "源数据更新后必须重新部署");
+
+        // 用户词典（*.userdb）运行期变动不应触发部署
+        std::fs::create_dir_all(dir.join("wubi86.userdb")).unwrap();
+        let userdb = dir.join("wubi86.userdb").join("CURRENT");
+        std::fs::write(&userdb, "x").unwrap();
+        set_mtime(&userdb, now + Duration::from_secs(20));
+        set_mtime(&marker, now + Duration::from_secs(10));
+        assert!(has_own_artifacts(&dir), "userdb 变动不应要求重新部署");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
 
 /// 复制随包数据：用户定制与既有部署产物不动。
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
@@ -362,22 +468,36 @@ pub fn create_session() -> Result<Session> {
     Ok(Session::new(id))
 }
 
-/// 默认方案：`default.custom.yaml` 的 `schema_list` 第一项 → `default.yaml`
-/// 的同名字段 → 目录里第一个 `*.schema.yaml`。
+/// 默认方案：`user.yaml` 的 `var/previously_selected_schema`（仍在启用列表里时
+/// 优先，对齐 librime/Switcher 恢复上次方案的行为）→ `default.custom.yaml` 的
+/// `schema_list` 第一项 → `default.yaml` 的同名字段 → 目录里第一个
+/// `*.schema.yaml`。
 fn default_schema_id() -> Option<String> {
     let dir = USER_DIR.get()?;
+    let previous = rime_config::Config::load_from_file(dir.join("user.yaml"))
+        .ok()
+        .and_then(|config| config.get_string("var/previously_selected_schema"))
+        .filter(|id| !id.is_empty());
     for name in ["default.custom.yaml", "default.yaml"] {
         let path = dir.join(name);
         if !path.is_file() {
             continue;
         }
         let config = rime_config::Config::load_from_file(&path).ok()?;
-        if let Some(list) = config.get_list("patch/schema_list") {
-            if let Some(id) = first_schema_in(list) {
-                return Some(id);
+        let fix_order = config
+            .get_bool("switcher/fix_schema_list_order")
+            .unwrap_or(false);
+        let list = config
+            .get_list("patch/schema_list")
+            .or_else(|| config.get_list("schema_list"));
+        if let Some(list) = list {
+            if !fix_order {
+                if let Some(previous) = previous.as_deref() {
+                    if list_contains_schema(list, previous) {
+                        return Some(previous.to_string());
+                    }
+                }
             }
-        }
-        if let Some(list) = config.get_list("schema_list") {
             if let Some(id) = first_schema_in(list) {
                 return Some(id);
             }
@@ -396,6 +516,14 @@ fn default_schema_id() -> Option<String> {
         .collect();
     schemas.sort();
     schemas.into_iter().next()
+}
+
+fn list_contains_schema(list: &rime_config::ConfigList, schema_id: &str) -> bool {
+    list.iter().any(|item| {
+        item.as_map()
+            .and_then(|map| map.get_value("schema"))
+            .is_some_and(|value| value.to_string_value() == schema_id)
+    })
 }
 
 fn first_schema_in(list: &rime_config::ConfigList) -> Option<String> {
