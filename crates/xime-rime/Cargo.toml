@@ -21,9 +21,9 @@ librime-sys2 = { path = "../librime-sys2", optional = true }
 # 相对路径：git 依赖被 cargo 检出到 ~/.cargo/git/checkouts 后，路径依赖会
 # 落到 checkout 之外，CI / 其它宿主无法解析。本地联调在宿主仓的
 # .cargo/config.toml 里把这两个包 patch 到 ../libxime。
-libxime_api = { git = "https://github.com/ximeiorg/libxime.git", rev = "3bf4ee8b13c4340cdfcb823ddae8476ff49306fe", package = "api", optional = true }
+libxime_api = { git = "https://github.com/ximeiorg/libxime.git", rev = "aa2a9676ae5595aeac0b8f7e1bda1cf95c22496d", package = "api", optional = true }
 # libxime 的 YAML 配置层（与上面同一个仓库），Config / CustomSettings 用。
-rime_config = { git = "https://github.com/ximeiorg/libxime.git", rev = "3bf4ee8b13c4340cdfcb823ddae8476ff49306fe", package = "config", optional = true }
+rime_config = { git = "https://github.com/ximeiorg/libxime.git", rev = "aa2a9676ae5595aeac0b8f7e1bda1cf95c22496d", package = "config", optional = true }
 tracing.workspace = true
 thiserror.workspace = true
 
